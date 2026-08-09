@@ -10,7 +10,12 @@ export type ResumeSegment = {
 export type Strength = { point: string; detail: string };
 export type Weakness = { point: string; suggestion: string };
 
+// "full" = rewrite the resume + cover letter + gap analysis.
+// "cover" = cover letter only; the resume fields come back empty.
+export type AnalysisMode = "full" | "cover";
+
 export type AnalysisResult = {
+  mode: AnalysisMode;
   keywords: string[];
   matchedKeywords: string[];
   missingKeywords: string[];

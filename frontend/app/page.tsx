@@ -1,19 +1,37 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { AnalysisResult } from "./lib/types";
+import type { AnalysisMode, AnalysisResult } from "./lib/types";
 import { ResultsTabs } from "./components/ResultsTabs";
+import { JobsFinder } from "./components/JobsFinder";
 
 const STORE_KEY = "meetmyresume.session.v1";
+const DOCX_KEY = "meetmyresume.docx.v1"; // original .docx bytes (base64), kept separately
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(((r.result as string).split(",")[1]) ?? "");
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(file);
+  });
+}
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 
-const ANALYZE_STAGES = [
-  "Reading your resume…",
-  "Extracting job keywords…",
-  "Writing your tailored cover letter…",
-  "Optimizing your resume for ATS…",
-  "Analyzing strengths & gaps…",
-];
+const ANALYZE_STAGES: Record<AnalysisMode, string[]> = {
+  full: [
+    "Reading your resume…",
+    "Extracting job keywords…",
+    "Writing your tailored cover letter…",
+    "Optimizing your resume for ATS…",
+    "Analyzing strengths & gaps…",
+  ],
+  cover: [
+    "Reading your resume…",
+    "Extracting job keywords…",
+    "Writing your tailored cover letter…",
+  ],
+};
 
 type Persisted = {
   resumeText: string;
@@ -21,6 +39,7 @@ type Persisted = {
   jobText: string;
   jobMode: "paste" | "url";
   jobUrl: string;
+  mode: AnalysisMode;
   result: AnalysisResult | null;
 };
 
@@ -30,7 +49,10 @@ export default function Home() {
   const [jobText, setJobText] = useState("");
   const [jobMode, setJobMode] = useState<"paste" | "url">("paste");
   const [jobUrl, setJobUrl] = useState("");
+  const [mode, setMode] = useState<AnalysisMode>("full");
   const [result, setResult] = useState<AnalysisResult | null>(null);
+  // Original .docx so we can edit it in place on download (null for PDF uploads).
+  const [originalDocx, setOriginalDocx] = useState<{ base64: string; name: string } | null>(null);
 
   const [parsing, setParsing] = useState(false);
   const [fetching, setFetching] = useState(false);
@@ -42,6 +64,7 @@ export default function Home() {
   const [analyzeError, setAnalyzeError] = useState("");
 
   const [hydrated, setHydrated] = useState(false);
+  const [view, setView] = useState<"tailor" | "jobs">("tailor");
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // --- sessionStorage: load once, then persist on change -------------------
@@ -55,8 +78,11 @@ export default function Home() {
         setJobText(s.jobText ?? "");
         setJobMode(s.jobMode ?? "paste");
         setJobUrl(s.jobUrl ?? "");
+        setMode(s.mode ?? "full");
         setResult(s.result ?? null);
       }
+      const docxRaw = sessionStorage.getItem(DOCX_KEY);
+      if (docxRaw) setOriginalDocx(JSON.parse(docxRaw));
     } catch {
       /* ignore corrupt session data */
     }
@@ -65,13 +91,21 @@ export default function Home() {
 
   useEffect(() => {
     if (!hydrated) return;
-    const snapshot: Persisted = { resumeText, resumeFileName, jobText, jobMode, jobUrl, result };
+    const snapshot: Persisted = {
+      resumeText,
+      resumeFileName,
+      jobText,
+      jobMode,
+      jobUrl,
+      mode,
+      result,
+    };
     try {
       sessionStorage.setItem(STORE_KEY, JSON.stringify(snapshot));
     } catch {
       /* quota — non-fatal */
     }
-  }, [hydrated, resumeText, resumeFileName, jobText, jobMode, jobUrl, result]);
+  }, [hydrated, resumeText, resumeFileName, jobText, jobMode, jobUrl, mode, result]);
 
   // --- resume upload -------------------------------------------------------
   const uploadResume = useCallback(async (file: File) => {
@@ -102,6 +136,24 @@ export default function Home() {
       if (!res.ok) throw new Error(data.error || "Could not parse the resume.");
       setResumeText(data.text);
       setResumeFileName(file.name);
+
+      // Keep the original .docx so downloads can edit it in place (PDF can't be).
+      const isDocx =
+        name.endsWith(".docx") ||
+        file.type ===
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+      if (isDocx) {
+        const docx = { base64: await fileToBase64(file), name: file.name };
+        setOriginalDocx(docx);
+        try {
+          sessionStorage.setItem(DOCX_KEY, JSON.stringify(docx));
+        } catch {
+          /* too big for sessionStorage — keep in memory only */
+        }
+      } else {
+        setOriginalDocx(null);
+        sessionStorage.removeItem(DOCX_KEY);
+      }
     } catch (err) {
       setResumeError(err instanceof Error ? err.message : "Could not parse the resume.");
     } finally {
@@ -161,16 +213,17 @@ export default function Home() {
     setStage(0);
     setResult(null);
     // ponytail: cosmetic stage ticker over a single request — real per-stage
-    // streaming isn't worth an SSE pipeline for one Gemini call.
+    // streaming isn't worth an SSE pipeline for one AI call.
+    const stages = ANALYZE_STAGES[mode];
     const ticker = setInterval(
-      () => setStage((s) => Math.min(s + 1, ANALYZE_STAGES.length - 1)),
+      () => setStage((s) => Math.min(s + 1, stages.length - 1)),
       1600
     );
     try {
       const res = await fetch("/api/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ resumeText, jobText }),
+        body: JSON.stringify({ resumeText, jobText, mode }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Analysis failed.");
@@ -182,69 +235,93 @@ export default function Home() {
       clearInterval(ticker);
       setAnalyzing(false);
     }
-  }, [resumeText, jobText]);
+  }, [resumeText, jobText, mode]);
 
   const resetAll = useCallback(() => {
     setResumeText("");
     setResumeFileName("");
     setJobText("");
     setJobUrl("");
+    setMode("full");
     setResult(null);
     setResumeError("");
     setJobError("");
     setAnalyzeError("");
+    setOriginalDocx(null);
     sessionStorage.removeItem(STORE_KEY);
+    sessionStorage.removeItem(DOCX_KEY);
   }, []);
 
   const canAnalyze = resumeText.trim().length >= 30 && jobText.trim().length >= 30 && !analyzing;
 
   return (
     <div className="min-h-screen">
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-5xl items-center justify-between gap-4 px-4 py-4 sm:px-6">
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-sm font-bold text-white">
-              M
-            </div>
-            <span className="text-lg font-semibold tracking-tight text-slate-900">
-              MeetMyResume
-            </span>
+      <header className="border-b border-neutral-200">
+        <div className="mx-auto flex max-w-2xl items-center justify-between px-5 py-4 sm:px-6">
+          <div className="flex items-center gap-6">
+            <span className="text-[15px] font-semibold tracking-tight">MeetMyResume</span>
+            <nav className="flex gap-4 text-sm">
+              <button
+                onClick={() => setView("tailor")}
+                className={
+                  view === "tailor"
+                    ? "font-medium text-neutral-900"
+                    : "text-neutral-400 transition-colors hover:text-neutral-900"
+                }
+              >
+                Tailor
+              </button>
+              <button
+                onClick={() => setView("jobs")}
+                className={
+                  view === "jobs"
+                    ? "font-medium text-neutral-900"
+                    : "text-neutral-400 transition-colors hover:text-neutral-900"
+                }
+              >
+                Find jobs
+              </button>
+            </nav>
           </div>
-          <span className="hidden items-center gap-1.5 rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-600 sm:flex">
+          <span className="hidden items-center gap-1.5 text-xs text-neutral-500 sm:flex">
             <LockIcon />
-            Private to your session
+            Private to this tab
           </span>
         </div>
       </header>
 
-      <main className="mx-auto max-w-5xl px-4 py-8 sm:px-6 sm:py-10">
-        <div className="mb-8">
-          <h1 className="text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">
-            Tailor your resume to any job
+      <main className="mx-auto max-w-2xl px-5 pb-24 pt-12 sm:px-6 sm:pt-16">
+        {view === "jobs" && <JobsFinder defaultKeywords={result?.keywords ?? []} />}
+
+        <div className={view === "tailor" ? "" : "hidden"}>
+        {/* Hero */}
+        <div>
+          <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">
+            Make your resume fit the job.
           </h1>
-          <p className="mt-2 max-w-2xl text-slate-600">
-            Upload your resume and a job description. Get a tailored cover letter, an ATS-optimized
-            resume with highlighted edits, and an honest strengths &amp; weaknesses breakdown.
+          <p className="mt-3 max-w-lg text-[15px] leading-relaxed text-neutral-500">
+            Upload your resume and the job posting, then pick what you need: the full tailoring
+            treatment, or just a cover letter.
           </p>
-          <p className="mt-3 flex items-center gap-1.5 text-sm text-slate-500">
+          <p className="mt-4 flex items-center gap-1.5 text-[13px] text-neutral-400">
             <LockIcon />
-            Your data is never stored on a server. Everything lives in this browser session only.
+            Nothing is stored on a server — everything lives in this tab.
           </p>
         </div>
 
         {/* Step 1 — Resume */}
-        <Card step={1} title="Upload your resume" done={!!resumeText}>
+        <Step number="1" title="Your resume" done={!!resumeText}>
           <div
             onDragOver={(e) => e.preventDefault()}
             onDrop={onDrop}
             onClick={() => fileInputRef.current?.click()}
-            className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 px-6 py-8 text-center transition-colors hover:border-indigo-400 hover:bg-indigo-50/40"
+            className="flex cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed border-neutral-300 bg-neutral-50 px-6 py-10 text-center transition-colors hover:border-neutral-900 hover:bg-white"
           >
             <UploadIcon />
-            <p className="mt-2 text-sm font-medium text-slate-700">
-              {parsing ? "Parsing resume…" : "Drop your resume here, or click to browse"}
+            <p className="mt-3 text-sm font-medium">
+              {parsing ? "Reading your resume…" : "Drop your resume here, or tap to browse"}
             </p>
-            <p className="mt-1 text-xs text-slate-500">PDF or DOCX, up to 10 MB</p>
+            <p className="mt-1 text-xs text-neutral-400">PDF or Word (.docx), up to 10 MB</p>
             <input
               ref={fileInputRef}
               type="file"
@@ -261,32 +338,34 @@ export default function Home() {
           {resumeError && <ErrorLine>{resumeError}</ErrorLine>}
 
           {resumeText && (
-            <div className="mt-4 animate-fade-in">
-              <div className="mb-2 flex items-center justify-between">
-                <label className="flex items-center gap-1.5 text-sm font-medium text-slate-700">
+            <div className="mt-5 animate-fade-in">
+              <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                <span className="flex items-center gap-1.5 text-[13px] font-medium text-emerald-600">
                   <CheckIcon />
-                  Parsed preview{resumeFileName ? ` · ${resumeFileName}` : ""}
-                </label>
-                <span className="text-xs text-slate-400">Editable — fix anything that parsed wrong</span>
+                  {resumeFileName || "Resume loaded"}
+                </span>
+                <span className="text-xs text-neutral-400">
+                  Editable — fix anything that parsed wrong
+                </span>
               </div>
               <textarea
                 value={resumeText}
                 onChange={(e) => setResumeText(e.target.value)}
                 spellCheck={false}
-                className="h-44 w-full resize-y rounded-lg border border-slate-300 bg-white p-3 font-mono text-xs leading-relaxed text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+                className="h-44 w-full resize-y rounded-lg border border-neutral-200 bg-white p-3.5 font-mono text-base leading-relaxed outline-none transition-colors focus:border-neutral-400 focus:ring-2 focus:ring-neutral-900/5 sm:text-xs"
               />
             </div>
           )}
-        </Card>
+        </Step>
 
         {/* Step 2 — Job */}
-        <Card step={2} title="Add the job description" done={jobText.trim().length >= 30}>
-          <div className="mb-3 inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-sm">
+        <Step number="2" title="The job" done={jobText.trim().length >= 30}>
+          <div className="mb-4 inline-flex rounded-lg bg-neutral-100 p-0.5 text-sm">
             <ToggleButton active={jobMode === "paste"} onClick={() => setJobMode("paste")}>
               Paste text
             </ToggleButton>
             <ToggleButton active={jobMode === "url"} onClick={() => setJobMode("url")}>
-              Enter URL
+              From a URL
             </ToggleButton>
           </div>
 
@@ -298,12 +377,12 @@ export default function Home() {
                 onChange={(e) => setJobUrl(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && !fetching && fetchJob()}
                 placeholder="https://company.com/careers/role"
-                className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+                className="flex-1 rounded-lg border border-neutral-200 bg-white px-3.5 py-3 text-base outline-none transition-colors focus:border-neutral-400 focus:ring-2 focus:ring-neutral-900/5 sm:py-2.5 sm:text-sm"
               />
               <button
                 onClick={fetchJob}
                 disabled={fetching || !jobUrl}
-                className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+                className="rounded-lg bg-neutral-900 px-5 py-3 text-sm font-medium text-white transition-colors hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-40 sm:py-2.5"
               >
                 {fetching ? "Fetching…" : "Fetch"}
               </button>
@@ -318,42 +397,65 @@ export default function Home() {
                 ? "The extracted job description will appear here. You can edit it before analyzing."
                 : "Paste the full job description here…"
             }
-            className="h-44 w-full resize-y rounded-lg border border-slate-300 bg-white p-3 text-sm leading-relaxed text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+            className="h-44 w-full resize-y rounded-lg border border-neutral-200 bg-white p-3.5 text-base leading-relaxed outline-none transition-colors focus:border-neutral-400 focus:ring-2 focus:ring-neutral-900/5 sm:text-sm"
           />
           {jobError && <ErrorLine>{jobError}</ErrorLine>}
-        </Card>
+        </Step>
+
+        {/* Step 3 — What to generate */}
+        <Step number="3" title="What you want">
+          <div className="grid gap-3 sm:grid-cols-2" role="radiogroup" aria-label="What to generate">
+            <OptionCard
+              active={mode === "full"}
+              onClick={() => setMode("full")}
+              title="Tailor my whole resume"
+              description="Rewritten bullets you approve one by one, ATS keywords, strengths and gaps — and a cover letter."
+            />
+            <OptionCard
+              active={mode === "cover"}
+              onClick={() => setMode("cover")}
+              title="Just a cover letter"
+              description="A cover letter written for this role only. Quicker, and your resume is left alone."
+            />
+          </div>
+        </Step>
 
         {/* Generate */}
-        <div className="mt-6 flex flex-col items-start gap-3">
-          <div className="flex flex-wrap items-center gap-3">
+        <div className="mt-12 border-t border-neutral-200 pt-8">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
             <button
               onClick={analyze}
               disabled={!canAnalyze}
-              className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-300"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-neutral-900 px-6 py-3 text-sm font-medium text-white transition-colors hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-30 sm:w-auto"
             >
-              {analyzing ? <Spinner /> : <SparkleIcon />}
-              {analyzing ? "Analyzing…" : "Analyze & generate"}
+              {analyzing ? (
+                <>
+                  <Spinner /> Working on it…
+                </>
+              ) : (
+                <>
+                  {mode === "cover" ? "Write my cover letter" : "Tailor my resume"}{" "}
+                  <span aria-hidden>→</span>
+                </>
+              )}
             </button>
-            {(resumeText || jobText || result) && (
+            {(resumeText || jobText || result) && !analyzing && (
               <button
                 onClick={resetAll}
-                className="text-sm font-medium text-slate-500 underline-offset-2 hover:text-slate-800 hover:underline"
+                className="text-[13px] text-neutral-400 underline-offset-4 hover:text-neutral-900 hover:underline"
               >
-                Clear everything
+                Start over
               </button>
             )}
           </div>
 
           {analyzing && (
-            <div className="w-full max-w-md animate-fade-in rounded-lg border border-indigo-100 bg-indigo-50 p-4">
-              <div className="flex items-center gap-2 text-sm font-medium text-indigo-900">
-                <Spinner className="text-indigo-600" />
-                {ANALYZE_STAGES[stage]}
-              </div>
-              <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-indigo-100">
+            <div className="mt-6 max-w-sm animate-fade-in">
+              <p className="text-[13px] text-neutral-500">{ANALYZE_STAGES[mode][stage]}</p>
+              <div className="mt-2 h-0.5 w-full rounded-full bg-neutral-100">
                 <div
-                  className="h-full rounded-full bg-indigo-600 transition-all duration-700 ease-out"
-                  style={{ width: `${((stage + 1) / ANALYZE_STAGES.length) * 100}%` }}
+                  className="h-0.5 rounded-full bg-neutral-900 transition-all duration-700 ease-out"
+                  style={{ width: `${((stage + 1) / ANALYZE_STAGES[mode].length) * 100}%` }}
                 />
               </div>
             </div>
@@ -364,14 +466,15 @@ export default function Home() {
 
         {/* Results */}
         {result && (
-          <div id="results" className="mt-10 animate-fade-in">
-            <ResultsTabs result={result} />
+          <div id="results" className="mt-14 animate-fade-in scroll-mt-6">
+            <ResultsTabs result={result} originalDocx={originalDocx} />
           </div>
         )}
+        </div>
       </main>
 
-      <footer className="border-t border-slate-200 py-6 text-center text-sm text-slate-400">
-        MeetMyResume · Processed in-memory, stored only in your browser session.
+      <footer className="border-t border-neutral-200 py-8 text-center text-xs text-neutral-400">
+        MeetMyResume — processed in memory, never stored.
       </footer>
     </div>
   );
@@ -379,28 +482,31 @@ export default function Home() {
 
 /* ---------------------------------------------------------------- helpers */
 
-function Card({
-  step,
+function Step({
+  number,
   title,
   done,
   children,
 }: {
-  step: number;
+  number: string;
   title: string;
   done?: boolean;
   children: React.ReactNode;
 }) {
   return (
-    <section className="mt-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-      <div className="mb-4 flex items-center gap-3">
-        <span
-          className={`flex h-7 w-7 items-center justify-center rounded-full text-sm font-semibold ${
-            done ? "bg-green-100 text-green-700" : "bg-indigo-100 text-indigo-700"
-          }`}
-        >
-          {done ? <CheckIcon /> : step}
-        </span>
-        <h2 className="text-lg font-semibold text-slate-900">{title}</h2>
+    <section className="mt-12 border-t border-neutral-200 pt-8">
+      <div className="mb-5 flex items-end justify-between">
+        <div>
+          <p className="text-[11px] font-medium uppercase tracking-widest text-neutral-400">
+            Step {number}
+          </p>
+          <h2 className="mt-1 text-lg font-semibold tracking-tight">{title}</h2>
+        </div>
+        {done && (
+          <span className="flex items-center gap-1 text-xs font-medium text-emerald-600">
+            <CheckIcon /> Done
+          </span>
+        )}
       </div>
       {children}
     </section>
@@ -419,8 +525,10 @@ function ToggleButton({
   return (
     <button
       onClick={onClick}
-      className={`rounded-md px-3 py-1.5 font-medium transition-colors ${
-        active ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"
+      className={`rounded-md px-3.5 py-1.5 font-medium transition-all ${
+        active
+          ? "bg-white text-neutral-900 shadow-sm ring-1 ring-neutral-200"
+          : "text-neutral-500 hover:text-neutral-900"
       }`}
     >
       {children}
@@ -428,9 +536,49 @@ function ToggleButton({
   );
 }
 
+function OptionCard({
+  active,
+  onClick,
+  title,
+  description,
+}: {
+  active: boolean;
+  onClick: () => void;
+  title: string;
+  description: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={active}
+      onClick={onClick}
+      className={`rounded-lg border bg-white p-4 text-left transition-colors ${
+        active
+          ? "border-neutral-900 ring-1 ring-neutral-900"
+          : "border-neutral-200 hover:border-neutral-400"
+      }`}
+    >
+      <span className="flex items-center gap-2">
+        <span
+          className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors ${
+            active ? "border-neutral-900" : "border-neutral-300"
+          }`}
+        >
+          {active && <span className="h-2 w-2 rounded-full bg-neutral-900" />}
+        </span>
+        <span className="text-sm font-medium">{title}</span>
+      </span>
+      <span className="mt-2 block text-[13px] leading-relaxed text-neutral-500">
+        {description}
+      </span>
+    </button>
+  );
+}
+
 function ErrorLine({ children }: { children: React.ReactNode }) {
   return (
-    <p className="mt-2 flex items-center gap-1.5 text-sm text-red-600" role="alert">
+    <p className="mt-3 flex items-center gap-1.5 text-sm text-red-600" role="alert">
       <WarnIcon />
       {children}
     </p>
@@ -457,7 +605,7 @@ function LockIcon() {
 
 function UploadIcon() {
   return (
-    <svg className="h-8 w-8 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
+    <svg className="h-6 w-6 text-neutral-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
       <path d="M12 16V4m0 0l-4 4m4-4l4 4" />
       <path d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2" />
     </svg>
@@ -466,7 +614,7 @@ function UploadIcon() {
 
 function CheckIcon() {
   return (
-    <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden>
+    <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden>
       <path d="M5 13l4 4L19 7" />
     </svg>
   );
@@ -476,14 +624,6 @@ function WarnIcon() {
   return (
     <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
       <path d="M12 9v4m0 4h.01M10.3 3.9l-8 14A2 2 0 004 21h16a2 2 0 001.7-3l-8-14a2 2 0 00-3.4 0z" />
-    </svg>
-  );
-}
-
-function SparkleIcon() {
-  return (
-    <svg className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-      <path d="M12 2l1.9 4.9L19 9l-5.1 2.1L12 16l-1.9-4.9L5 9l5.1-2.1L12 2z" />
     </svg>
   );
 }

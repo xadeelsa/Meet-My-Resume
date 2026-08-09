@@ -6,16 +6,17 @@
 }
 
 body {
-  background: #f8fafc; /* slate-50 */
-  color: #0f172a; /* slate-900 */
+  background: #ffffff;
+  color: #0a0a0a;
   font-family: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
 }
 
 /* Subtle fade-in used for stepping through the flow and revealing results. */
 @keyframes mmr-fade-in {
   from {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
@@ -24,5 +25,13 @@ body {
 }
 
 .animate-fade-in {
-  animation: mmr-fade-in 0.3s ease-out both;
+  animation: mmr-fade-in 0.25s ease-out both;
+}
+
+/* Horizontal tab strips on mobile scroll without showing a scrollbar. */
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
